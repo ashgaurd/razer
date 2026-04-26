@@ -1,0 +1,433 @@
+/**
+ * Buy Operations
+ *
+ * Handles all buy transactions for Solana tokens.
+ */
+
+import { loadConfigFromCookies } from "./storage";
+import { TRADING, BASE_CURRENCIES, API_ENDPOINTS } from "./constants";
+import type {
+  WalletBuy,
+  BundleMode,
+  BuyConfig,
+  BuyBundle,
+  BuyResult,
+} from "./types";
+import { parseTransactionBundles, type RawTransactionResponse } from "./transactionParsing";
+import {
+  addTradeHistory,
+  checkRateLimit,
+  getServerBaseUrl,
+  signAllTransactions,
+  createKeypairs,
+  getSlippageBps,
+  getFeeTipLamports,
+  processBatchResults,
+  createBatchErrorMessage,
+  sendTransactions,
+} from "./trading";
+
+export type {
+  WalletBuy,
+  BundleMode,
+  BuyConfig,
+  BuyBundle,
+  BuyResult,
+};
+
+// ============================================================================
+// Transaction Preparation
+// ============================================================================
+
+/**
+ * Get partially prepared transactions from the unified buy endpoint
+ */
+const getPartiallyPreparedTransactions = async (
+  wallets: WalletBuy[],
+  config: BuyConfig,
+): Promise<BuyBundle[]> => {
+  const baseUrl = getServerBaseUrl();
+
+  const isNonSolInput =
+    config.inputMint &&
+    config.inputMint !== BASE_CURRENCIES.SOL.mint;
+
+  const requestBody: Record<string, unknown> = {
+    tokenAddress: config.tokenAddress,
+    walletAddresses: wallets.map((wallet) => wallet.address),
+  };
+
+  if (isNonSolInput) {
+    requestBody["inputMint"] = config.inputMint;
+    requestBody["inputAmountRaw"] = config.amount;
+  } else {
+    requestBody["solAmount"] = config.amount;
+    if (config.amounts) {
+      requestBody["amounts"] = config.amounts;
+    }
+  }
+
+  requestBody["slippageBps"] = getSlippageBps(config.slippageBps);
+  requestBody["feeTipLamports"] = getFeeTipLamports(config.feeTipLamports);
+  requestBody["encoding"] = "base64";
+
+  const endpoint = `${baseUrl}${API_ENDPOINTS.SOL_BUY}`;
+
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(requestBody),
+  });
+
+  if (!response.ok) {
+    throw new Error(`HTTP error! Status: ${response.status}`);
+  }
+
+  const data = (await response.json()) as RawTransactionResponse;
+
+  if (!data.success) {
+    throw new Error(
+      data.error || "Failed to get partially prepared transactions",
+    );
+  }
+
+  return parseTransactionBundles(data) as BuyBundle[];
+};
+
+// ============================================================================
+// Execution Modes
+// ============================================================================
+
+/**
+ * Execute buy in single mode - process each wallet separately
+ */
+const executeBuySingleMode = async (
+  wallets: WalletBuy[],
+  config: BuyConfig,
+): Promise<BuyResult> => {
+  const singleDelay = config.singleDelay || TRADING.DEFAULT_SINGLE_DELAY_MS;
+  const results: unknown[] = [];
+  let successfulWallets = 0;
+  let failedWallets = 0;
+
+  for (let i = 0; i < wallets.length; i++) {
+    const wallet = wallets[i];
+
+    try {
+      const partiallyPreparedBundles = await getPartiallyPreparedTransactions(
+        [wallet],
+        config,
+      );
+
+      if (partiallyPreparedBundles.length === 0) {
+        failedWallets++;
+        continue;
+      }
+
+      const walletKeypairs = createKeypairs([wallet]);
+      const signedBase64Txs = signAllTransactions(
+        partiallyPreparedBundles,
+        walletKeypairs,
+      );
+
+      if (signedBase64Txs.length > 0) {
+        await checkRateLimit();
+        const result = await sendTransactions(signedBase64Txs);
+        results.push(result);
+      }
+
+      successfulWallets++;
+
+      if (i < wallets.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, singleDelay));
+      }
+    } catch (err) {
+      console.error("[buy:single] wallet failed:", wallet.address, err);
+      failedWallets++;
+    }
+  }
+
+  return {
+    success: successfulWallets > 0,
+    result: results,
+    error: createBatchErrorMessage(successfulWallets, failedWallets),
+  };
+};
+
+/**
+ * Execute buy in batch mode - process wallets in batches
+ */
+const executeBuyBatchMode = async (
+  wallets: WalletBuy[],
+  config: BuyConfig,
+): Promise<BuyResult> => {
+  const batchSize = 4;
+  const batchDelay = config.batchDelay || TRADING.DEFAULT_BATCH_DELAY_MS;
+  const results: unknown[] = [];
+  let successfulBatches = 0;
+  let failedBatches = 0;
+
+  const batches: WalletBuy[][] = [];
+  for (let i = 0; i < wallets.length; i += batchSize) {
+    batches.push(wallets.slice(i, i + batchSize));
+  }
+
+  for (let i = 0; i < batches.length; i++) {
+    const batch = batches[i];
+
+    try {
+      const partiallyPreparedBundles = await getPartiallyPreparedTransactions(
+        batch,
+        config,
+      );
+
+      if (partiallyPreparedBundles.length === 0) {
+        failedBatches++;
+        continue;
+      }
+
+      const walletKeypairs = createKeypairs(batch);
+      const signedBase64Txs = signAllTransactions(
+        partiallyPreparedBundles,
+        walletKeypairs,
+      );
+
+      if (signedBase64Txs.length > 0) {
+        await checkRateLimit();
+        const result = await sendTransactions(signedBase64Txs);
+        results.push(result);
+      }
+
+      successfulBatches++;
+
+      if (i < batches.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, batchDelay));
+      }
+    } catch (err) {
+      console.error("[buy:batch] batch failed:", err);
+      failedBatches++;
+    }
+  }
+
+  return {
+    success: successfulBatches > 0,
+    result: results,
+    error: createBatchErrorMessage(successfulBatches, failedBatches),
+  };
+};
+
+/**
+ * Execute buy in all-in-one mode - process all wallets simultaneously
+ */
+const executeBuyAllInOneMode = async (
+  wallets: WalletBuy[],
+  config: BuyConfig,
+): Promise<BuyResult> => {
+  const maxWallets = 4;
+  const cappedWallets = wallets.slice(0, maxWallets);
+  const partiallyPreparedBundles = await getPartiallyPreparedTransactions(
+    cappedWallets,
+    config,
+  );
+
+  if (partiallyPreparedBundles.length === 0) {
+    return { success: false, error: "No transactions generated." };
+  }
+
+  const walletKeypairs = createKeypairs(cappedWallets);
+  const signedBase64Txs = signAllTransactions(
+    partiallyPreparedBundles,
+    walletKeypairs,
+  );
+
+  if (signedBase64Txs.length === 0) {
+    return { success: false, error: "Failed to sign any transactions" };
+  }
+
+  const bundlePromises = [signedBase64Txs].map(async (txs, index) => {
+    await new Promise((resolve) =>
+      setTimeout(resolve, index * TRADING.DEFAULT_BUNDLE_DELAY_MS),
+    );
+
+    try {
+      const result = await sendTransactions(txs);
+      return { success: true, result };
+    } catch (err) {
+      console.error("[buy:all-in-one] send failed:", err);
+      return { success: false };
+    }
+  });
+
+  const senderResults = await Promise.allSettled(bundlePromises);
+  const { success, results, successCount, failCount } =
+    processBatchResults(senderResults);
+
+  return {
+    success,
+    result: results,
+    error: createBatchErrorMessage(successCount, failCount),
+  };
+};
+
+// ============================================================================
+// Main Export
+// ============================================================================
+
+/**
+ * Execute unified buy operation
+ */
+export const executeBuy = async (
+  wallets: WalletBuy[],
+  config: BuyConfig,
+): Promise<BuyResult> => {
+  const appConfig = loadConfigFromCookies();
+  const bundleMode = config.bundleMode || "batch";
+  const inputMint =
+    config.inputMint ||
+    appConfig?.baseCurrencyMint ||
+    BASE_CURRENCIES.SOL.mint;
+
+  try {
+    let result: BuyResult;
+    switch (bundleMode) {
+      case "single":
+        result = await executeBuySingleMode(wallets, config);
+        break;
+      case "batch":
+        result = await executeBuyBatchMode(wallets, config);
+        break;
+      case "all-in-one":
+        result = await executeBuyAllInOneMode(wallets, config);
+        break;
+      default:
+        throw new Error(`Invalid bundle mode: ${bundleMode as string}`);
+    }
+
+    addTradeHistory({
+      type: "buy",
+      tokenAddress: config.tokenAddress,
+      walletsCount: wallets.length,
+      amount: config.amount,
+      amountType: "base-currency",
+      baseCurrencyMint: inputMint,
+      success: result.success,
+      error: result.error,
+      bundleMode,
+    });
+
+    return result;
+  } catch (error) {
+    const errorMessage =
+      error instanceof Error ? error.message : "Unknown error executing buy";
+
+    addTradeHistory({
+      type: "buy",
+      tokenAddress: config.tokenAddress,
+      walletsCount: wallets.length,
+      amount: config.amount,
+      amountType: "base-currency",
+      baseCurrencyMint: inputMint,
+      success: false,
+      error: errorMessage,
+      bundleMode,
+    });
+
+    return { success: false, error: errorMessage };
+  }
+};
+
+// ============================================================================
+// Validation
+// ============================================================================
+
+/**
+ * Validate buy inputs
+ */
+export const validateBuyInputs = (
+  wallets: WalletBuy[],
+  config: BuyConfig,
+  walletBalances: Map<string, number>,
+  baseCurrencySymbol: string = "SOL",
+): { valid: boolean; error?: string } => {
+  if (!config.tokenAddress) {
+    return { valid: false, error: "Invalid token address" };
+  }
+
+  if (isNaN(config.amount) || config.amount <= 0) {
+    return { valid: false, error: `Invalid ${baseCurrencySymbol} amount` };
+  }
+
+  if (config.amounts) {
+    if (config.amounts.length !== wallets.length) {
+      return {
+        valid: false,
+        error: "Custom amounts array length must match wallets array length",
+      };
+    }
+
+    for (const amount of config.amounts) {
+      if (isNaN(amount) || amount <= 0) {
+        return {
+          valid: false,
+          error: "All custom amounts must be positive numbers",
+        };
+      }
+    }
+  }
+
+  if (
+    config.slippageBps !== undefined &&
+    (isNaN(config.slippageBps) || config.slippageBps < 0)
+  ) {
+    return { valid: false, error: "Invalid slippage value" };
+  }
+
+  if (!wallets.length) {
+    return { valid: false, error: "No wallets provided" };
+  }
+
+  for (const wallet of wallets) {
+    if (!wallet.address || !wallet.privateKey) {
+      return { valid: false, error: "Invalid wallet data" };
+    }
+
+    const balance = walletBalances.get(wallet.address) || 0;
+    const requiredAmount = config.amounts
+      ? config.amounts[wallets.indexOf(wallet)]
+      : config.amount;
+
+    if (balance < requiredAmount) {
+      return {
+        valid: false,
+        error: `Wallet ${wallet.address.substring(0, 6)}... has insufficient ${baseCurrencySymbol} balance`,
+      };
+    }
+  }
+
+  return { valid: true };
+};
+
+/**
+ * Helper function to create buy config with default values
+ */
+export const createBuyConfig = (config: {
+  tokenAddress: string;
+  amount: number;
+  inputMint?: string;
+  amounts?: number[];
+  slippageBps?: number;
+  feeTipLamports?: number;
+  bundleMode?: BundleMode;
+  batchDelay?: number;
+  singleDelay?: number;
+}): BuyConfig => ({
+  tokenAddress: config.tokenAddress,
+  amount: config.amount,
+  inputMint: config.inputMint,
+  amounts: config.amounts,
+  slippageBps: config.slippageBps,
+  feeTipLamports: config.feeTipLamports,
+  bundleMode: config.bundleMode || "batch",
+  batchDelay: config.batchDelay,
+  singleDelay: config.singleDelay,
+});
